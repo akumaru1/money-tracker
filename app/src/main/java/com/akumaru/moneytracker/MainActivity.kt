@@ -33,9 +33,15 @@ class MainActivity : ComponentActivity() {
                 var screen by rememberSaveable { mutableStateOf(Screen.Home) }
                 BackHandler(enabled = screen != Screen.Home) { screen = Screen.Home }
                 when (screen) {
-                    Screen.Home -> HomeScreen(vm, onCategorize = { screen = Screen.Categorize }, onRules = { screen = Screen.Rules })
+                    Screen.Home -> HomeScreen(
+                        vm,
+                        onCategorize = { screen = Screen.Categorize },
+                        onRules = { screen = Screen.Rules },
+                        onCategories = { screen = Screen.Categories },
+                    )
                     Screen.Categorize -> CategorizeScreen(vm, onDone = { screen = Screen.Home })
                     Screen.Rules -> RulesScreen(vm, onBack = { screen = Screen.Home })
+                    Screen.Categories -> CategoriesScreen(vm, onBack = { screen = Screen.Home })
                 }
             }
         }
@@ -57,7 +63,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-enum class Screen { Home, Categorize, Rules }
+enum class Screen { Home, Categorize, Rules, Categories }
 
 @Composable
 fun AppTheme(content: @Composable () -> Unit) {

@@ -9,7 +9,8 @@ New builds install over the old one and keep your data (all builds are signed wi
 ## How it works
 - **Import**: `+` button, or open/share an `.xls` with the app. A transaction already in the app (same date, details, amount and balance) is skipped, so overlapping exports are safe.
 - **Sorting**: built-in rules handle known merchants (Setel, Shopee, Cyberport parking, …). Anything unknown goes into a one-tap queue; your choice is remembered for that payee and applied to its other transactions.
-- **Monthly view**: spending per month, spent / received / money left (bank balance after the month's last transaction), category donut, transaction list. Tap any transaction to change its category.
+- **Categories**: tap **New category** in any category picker to make your own with a name and colour. *⋮ → Categories & colours* lets you recolour any category and rename or delete your own (deleting sends its transactions back to the sorting queue).
+- **Monthly view**: spending per month and income per month, spent / received / money left (bank balance after the month's last transaction), spending and income category donuts, transaction list. Tap any transaction to change its category.
 
 Data is stored only on the phone (`money.json` in the app's private storage).
 
