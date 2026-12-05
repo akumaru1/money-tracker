@@ -28,6 +28,11 @@ data class Txn(
     val balance: Double,       // NaN if unknown
     val seq: Long,             // order of import, keeps same-day order as the bank's
     val category: String?,
+    /**
+     * Only for money-in transactions in the Refund category: key of the money-out
+     * transaction it gives back. null = not looked for yet, "" = user chose not to link.
+     */
+    val refundOf: String? = null,
 ) {
     val isIncome: Boolean get() = moneyIn > 0 && moneyOut == 0.0
     val month: String get() = date.substring(0, 7)
@@ -35,6 +40,7 @@ data class Txn(
 }
 
 const val NEEDS_CATEGORY = "Needs category"
+const val REFUND = "Refund"
 
 /** Colours the user picked, by category name. Read by [categoryColor] while drawing. */
 object CategoryColors {
@@ -68,7 +74,10 @@ class MoneyViewModel(app: Application) : AndroidViewModel(app) {
     var lastImport by mutableStateOf<ImportResult?>(null)
     var busy by mutableStateOf(false)
 
-    init { load() }
+    init {
+        load()
+        if (txns.any { it.isIncome && it.category == REFUND && it.refundOf == null }) { autoLinkAll(); save() }
+    }
 
     // ------------------------------------------------------------------ queries
 
@@ -84,6 +93,85 @@ class MoneyViewModel(app: Application) : AndroidViewModel(app) {
     fun incomeCategories(): List<String> = Categorizer.INCOME + customIncome
     fun categoriesFor(income: Boolean) = if (income) incomeCategories() else spendingCategories()
     fun isCustom(name: String, income: Boolean) = name in (if (income) customIncome else customSpending)
+
+    // ------------------------------------------------------------------ refunds & totals
+
+    fun byKey(): Map<String, Txn> = txns.associateBy { it.key }
+
+    /** Money-out key -> total refunded back to it. */
+    fun refundTotals(): Map<String, Double> {
+        val keys = byKey()
+        val out = HashMap<String, Double>()
+        for (t in txns) {
+            val o = t.refundOf
+            if (t.isIncome && t.category == REFUND && !o.isNullOrEmpty() && o in keys) {
+                out[o] = (out[o] ?: 0.0) + t.moneyIn
+            }
+        }
+        return out
+    }
+
+    /** True if this money-in is a refund linked to a purchase, so it isn't counted as money in. */
+    fun isLinkedRefund(t: Txn, keys: Map<String, Txn> = byKey()): Boolean =
+        t.isIncome && t.category == REFUND && !t.refundOf.isNullOrEmpty() && t.refundOf in keys
+
+    /** Money out after refunds: a fully refunded purchase counts as 0. */
+    fun netOut(t: Txn, refunds: Map<String, Double> = refundTotals()): Double =
+        if (t.isIncome) 0.0 else (t.moneyOut - (refunds[t.key] ?: 0.0)).coerceAtLeast(0.0)
+
+    /** Money out / money in of a month as shown in the charts (refunds cancelled out). */
+    fun totalOut(month: String, refunds: Map<String, Double> = refundTotals()): Double =
+        inMonth(month).sumOf { netOut(it, refunds) }
+
+    fun totalIn(month: String, keys: Map<String, Txn> = byKey()): Double =
+        inMonth(month).filter { it.isIncome && !isLinkedRefund(it, keys) }.sumOf { it.moneyIn }
+
+    /** Money-out transactions that [refund] could belong to, best guess first. */
+    fun refundCandidates(refund: Txn): List<Txn> {
+        val refunds = refundTotals()
+        val refDate = java.time.LocalDate.parse(refund.date)
+        val payee = refund.merchant.trim().lowercase()
+        return txns.filter {
+            !it.isIncome && it.date <= refund.date &&
+                java.time.LocalDate.parse(it.date) >= refDate.minusDays(120) &&
+                netOut(it, refunds) + (if (refund.refundOf == it.key) refund.moneyIn else 0.0) >= refund.moneyIn - 0.005
+        }.sortedWith(
+            compareBy<Txn>(
+                { kotlin.math.abs(it.moneyOut - refund.moneyIn) > 0.005 },      // same amount first
+                { it.merchant.trim().lowercase() != payee },                     // then same payee
+                { -java.time.LocalDate.parse(it.date).toEpochDay() },           // then most recent
+            )
+        )
+    }
+
+    /**
+     * Links an unlinked refund automatically when there's an obvious match:
+     * a purchase with exactly the same amount, or a bigger one from the same payee.
+     */
+    private fun autoLink(refund: Txn): Boolean {
+        val payee = refund.merchant.trim().lowercase()
+        val best = refundCandidates(refund).firstOrNull {
+            kotlin.math.abs(it.moneyOut - refund.moneyIn) < 0.005 || it.merchant.trim().lowercase() == payee
+        } ?: return false
+        replace(refund.key) { it.copy(refundOf = best.key) }
+        return true
+    }
+
+    private fun autoLinkAll() {
+        txns.filter { it.isIncome && it.category == REFUND && it.refundOf == null }
+            .forEach { r -> txns.firstOrNull { it.key == r.key }?.let { autoLink(it) } }
+    }
+
+    /** Sets what [refundKey] refunds; [outKey] null = don't link (count it as money in). */
+    fun linkRefund(refundKey: String, outKey: String?) {
+        replace(refundKey) { it.copy(refundOf = outKey ?: "") }
+        save()
+    }
+
+    private fun replace(key: String, f: (Txn) -> Txn) {
+        val i = txns.indexOfFirst { it.key == key }
+        if (i >= 0) txns[i] = f(txns[i])
+    }
 
     /** Balance after the last transaction of the month, from the bank's own balance column. */
     fun moneyLeft(month: String): Double? =
@@ -116,6 +204,7 @@ class MoneyViewModel(app: Application) : AndroidViewModel(app) {
                     )
                     added++
                 }
+                autoLinkAll()
                 save()
                 ImportResult(added, skipped, need)
             } catch (e: Exception) {
@@ -139,9 +228,10 @@ class MoneyViewModel(app: Application) : AndroidViewModel(app) {
             val t = txns[i]
             val samePayee = Categorizer.memoryKey(t.merchant, t.isIncome) == mkey
             if (t.key == txn.key || (remember && samePayee && t.category == null)) {
-                txns[i] = t.copy(category = category)
+                txns[i] = t.copy(category = category, refundOf = if (category == t.category) t.refundOf else null)
             }
         }
+        autoLinkAll()
         save()
     }
 
@@ -206,6 +296,11 @@ class MoneyViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deleteMonth(month: String) {
         txns.removeAll { it.month == month }
+        val keys = byKey()
+        for (i in txns.indices) {
+            val o = txns[i].refundOf
+            if (!o.isNullOrEmpty() && o !in keys) txns[i] = txns[i].copy(refundOf = null)
+        }
         save()
     }
 
@@ -242,6 +337,7 @@ class MoneyViewModel(app: Application) : AndroidViewModel(app) {
                         balance = if (o.isNull("bal")) Double.NaN else o.getDouble("bal"),
                         seq = o.getLong("seq"),
                         category = if (o.isNull("cat")) null else o.getString("cat"),
+                        refundOf = if (o.isNull("refundOf") || !o.has("refundOf")) null else o.getString("refundOf"),
                     )
                 )
             }
@@ -265,6 +361,7 @@ class MoneyViewModel(app: Application) : AndroidViewModel(app) {
                     .put("bal", if (t.balance.isNaN()) JSONObject.NULL else t.balance)
                     .put("seq", t.seq)
                     .put("cat", t.category ?: JSONObject.NULL)
+                    .put("refundOf", t.refundOf ?: JSONObject.NULL)
             )
         }
         val l = JSONObject()
