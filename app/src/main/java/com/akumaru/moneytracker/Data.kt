@@ -34,6 +34,15 @@ data class Txn(
     val amount: Double get() = if (isIncome) moneyIn else moneyOut
 }
 
+const val NEEDS_CATEGORY = "Needs category"
+
+/** Colours the user picked, by category name. Read by [categoryColor] while drawing. */
+object CategoryColors {
+    val custom = mutableStateMapOf<String, Int>()
+    fun set(name: String, argb: Int) { custom[name] = argb }
+    fun remove(name: String) { custom.remove(name) }
+}
+
 data class ImportResult(val added: Int, val skipped: Int, val needCategory: Int, val error: String? = null)
 
 /** Payees from the first (Nov 2026) statement whose category was already confirmed. */
@@ -53,6 +62,9 @@ class MoneyViewModel(app: Application) : AndroidViewModel(app) {
 
     val txns = mutableStateListOf<Txn>()
     val learned = mutableStateMapOf<String, String>()
+    /** Categories the user created, per side. */
+    val customSpending = mutableStateListOf<String>()
+    val customIncome = mutableStateListOf<String>()
     var lastImport by mutableStateOf<ImportResult?>(null)
     var busy by mutableStateOf(false)
 
@@ -67,6 +79,11 @@ class MoneyViewModel(app: Application) : AndroidViewModel(app) {
 
     fun uncategorized(): List<Txn> =
         txns.filter { it.category == null }.sortedWith(compareBy<Txn>({ it.date }, { it.seq }))
+
+    fun spendingCategories(): List<String> = Categorizer.SPENDING + customSpending
+    fun incomeCategories(): List<String> = Categorizer.INCOME + customIncome
+    fun categoriesFor(income: Boolean) = if (income) incomeCategories() else spendingCategories()
+    fun isCustom(name: String, income: Boolean) = name in (if (income) customIncome else customSpending)
 
     /** Balance after the last transaction of the month, from the bank's own balance column. */
     fun moneyLeft(month: String): Double? =
@@ -133,6 +150,60 @@ class MoneyViewModel(app: Application) : AndroidViewModel(app) {
         save()
     }
 
+    /** Adds a category. Returns an error message, or null when it worked. */
+    fun addCategory(rawName: String, income: Boolean, color: Int): String? {
+        val name = rawName.trim().replace(Regex("\\s+"), " ")
+        if (name.isEmpty()) return "Type a name"
+        if (name == NEEDS_CATEGORY) return "That name is reserved"
+        if (categoriesFor(income).any { it.equals(name, ignoreCase = true) }) return "\"$name\" already exists"
+        (if (income) customIncome else customSpending).add(name)
+        CategoryColors.set(name, color)
+        save()
+        return null
+    }
+
+    /** Renames a custom category everywhere and/or changes its colour. Returns an error message or null. */
+    fun editCategory(old: String, income: Boolean, rawName: String, color: Int): String? {
+        val name = rawName.trim().replace(Regex("\\s+"), " ")
+        val list = if (income) customIncome else customSpending
+        if (name != old) {
+            if (old !in list) return "Built-in categories can't be renamed"
+            if (name.isEmpty()) return "Type a name"
+            if (name == NEEDS_CATEGORY) return "That name is reserved"
+            if (categoriesFor(income).any { it != old && it.equals(name, ignoreCase = true) }) return "\"$name\" already exists"
+            list[list.indexOf(old)] = name
+            for (i in txns.indices) {
+                val t = txns[i]
+                if (t.isIncome == income && t.category == old) txns[i] = t.copy(category = name)
+            }
+            val prefix = if (income) "in:" else "out:"
+            learned.entries.filter { it.key.startsWith(prefix) && it.value == old }.map { it.key }
+                .forEach { learned[it] = name }
+            // keep the old colour entry if the other side still uses that name
+            if (old !in categoriesFor(!income)) CategoryColors.remove(old)
+        }
+        CategoryColors.set(name, color)
+        save()
+        return null
+    }
+
+    /** Deletes a custom category. Its transactions go back to "needs category". */
+    fun deleteCategory(name: String, income: Boolean) {
+        val list = if (income) customIncome else customSpending
+        if (!list.remove(name)) return
+        for (i in txns.indices) {
+            val t = txns[i]
+            if (t.isIncome == income && t.category == name) txns[i] = t.copy(category = null)
+        }
+        val prefix = if (income) "in:" else "out:"
+        learned.entries.filter { it.key.startsWith(prefix) && it.value == name }.map { it.key }
+            .forEach { learned.remove(it) }
+        if (name !in categoriesFor(!income)) CategoryColors.remove(name)
+        save()
+    }
+
+    fun usageCount(name: String, income: Boolean): Int = txns.count { it.isIncome == income && it.category == name }
+
     fun deleteMonth(month: String) {
         txns.removeAll { it.month == month }
         save()
@@ -154,6 +225,9 @@ class MoneyViewModel(app: Application) : AndroidViewModel(app) {
                 learned.clear()
                 l.keys().forEach { k -> learned[k] = l.getString(k) }
             }
+            root.optJSONArray("customSpending")?.let { a -> for (i in 0 until a.length()) customSpending.add(a.getString(i)) }
+            root.optJSONArray("customIncome")?.let { a -> for (i in 0 until a.length()) customIncome.add(a.getString(i)) }
+            root.optJSONObject("colors")?.let { c -> c.keys().forEach { k -> CategoryColors.set(k, c.getInt(k)) } }
             val arr = root.optJSONArray("txns") ?: JSONArray()
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
@@ -195,7 +269,15 @@ class MoneyViewModel(app: Application) : AndroidViewModel(app) {
         }
         val l = JSONObject()
         learned.forEach { (k, v) -> l.put(k, v) }
-        val text = JSONObject().put("txns", arr).put("learned", l).toString()
+        val colors = JSONObject()
+        CategoryColors.custom.forEach { (k, v) -> colors.put(k, v) }
+        val text = JSONObject()
+            .put("txns", arr)
+            .put("learned", l)
+            .put("customSpending", JSONArray(customSpending.toList()))
+            .put("customIncome", JSONArray(customIncome.toList()))
+            .put("colors", colors)
+            .toString()
         val tmp = File(file.parentFile, "money.json.tmp")
         tmp.writeText(text)
         tmp.renameTo(file)
