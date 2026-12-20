@@ -35,6 +35,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -53,6 +54,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -111,6 +115,19 @@ fun categoryColor(cat: String?): Color {
 
 fun rm(v: Double): String = "RM " + String.format(Locale.US, "%,.2f", v)
 
+/** Small line under a transaction that's part of a refund pair. */
+fun refundNote(t: Txn, keys: Map<String, Txn>, refunds: Map<String, Double>): String? {
+    if (t.isIncome && t.category == REFUND) {
+        val o = t.refundOf
+        return if (!o.isNullOrEmpty() && o in keys) "Refund of ${keys[o]!!.merchant} (${shortDay(keys[o]!!.date)}), not counted as money in"
+        else "Not linked to a purchase – tap to link"
+    }
+    val back = refunds[t.key] ?: return null
+    return if (back >= t.moneyOut - 0.005) "Fully refunded, not counted as money out" else "${rm(back)} refunded, counts as ${rm(t.moneyOut - back)}"
+}
+
+fun shortDay(d: String): String = LocalDate.parse(d).format(DateTimeFormatter.ofPattern("d MMM", Locale.ENGLISH))
+
 fun monthLabel(m: String): String =
     YearMonth.parse(m).format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.ENGLISH))
 
@@ -135,6 +152,8 @@ fun HomeScreen(vm: MoneyViewModel, onCategorize: () -> Unit, onRules: () -> Unit
     var menu by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<Txn?>(null) }
     var confirm by remember { mutableStateOf<String?>(null) } // "month" | "all"
+    var showIn by rememberSaveable { mutableStateOf(false) }   // charts: money in or money out
+    var linking by remember { mutableStateOf<String?>(null) }  // key of a refund to link
     val needCount = vm.uncategorized().size
 
     Scaffold(
@@ -165,15 +184,21 @@ fun HomeScreen(vm: MoneyViewModel, onCategorize: () -> Unit, onRules: () -> Unit
             }
         } else {
             val list = vm.inMonth(m)
-            val spending = list.filter { !it.isIncome }
-            val spent = spending.sumOf { it.moneyOut }
-            val received = list.filter { it.isIncome }.sumOf { it.moneyIn }
-            val byCat = spending.groupBy { it.category ?: NEEDS_CATEGORY }
-                .mapValues { e -> e.value.sumOf { it.moneyOut } }
-                .toList().sortedByDescending { it.second }
-            val incomeByCat = list.filter { it.isIncome }.groupBy { it.category ?: NEEDS_CATEGORY }
-                .mapValues { e -> e.value.sumOf { it.moneyIn } }
-                .toList().sortedByDescending { it.second }
+            val keys = vm.byKey()
+            val refunds = vm.refundTotals()
+            val outTotal = vm.totalOut(m, refunds)
+            val inTotal = vm.totalIn(m, keys)
+            // donut follows the In/Out switch; refunds are cancelled against their purchase
+            val byCat = if (showIn) {
+                list.filter { it.isIncome && !vm.isLinkedRefund(it, keys) }
+                    .groupBy { it.category ?: NEEDS_CATEGORY }
+                    .mapValues { e -> e.value.sumOf { it.moneyIn } }
+            } else {
+                list.filter { !it.isIncome }
+                    .groupBy { it.category ?: NEEDS_CATEGORY }
+                    .mapValues { e -> e.value.sumOf { vm.netOut(it, refunds) } }
+            }.filterValues { it > 0.005 }.toList().sortedByDescending { it.second }
+            val donutTotal = if (showIn) inTotal else outTotal
             // filter is "out:<cat>" or "in:<cat>" so a name used on both sides (Family) stays separate
             val shown = if (filter == null) list else list.filter {
                 (if (it.isIncome) "in:" else "out:") + (it.category ?: NEEDS_CATEGORY) == filter
@@ -202,15 +227,26 @@ fun HomeScreen(vm: MoneyViewModel, onCategorize: () -> Unit, onRules: () -> Unit
                 }
 
                 item {
-                    MonthlyBars(
-                        "Spending per month", months, m, MaterialTheme.colorScheme.primary,
-                        value = { mo -> vm.inMonth(mo).filter { !it.isIncome }.sumOf { it.moneyOut } },
-                    ) { month = it; filter = null }
+                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                        SegmentedButton(
+                            selected = !showIn,
+                            onClick = { showIn = false },
+                            shape = SegmentedButtonDefaults.itemShape(0, 2),
+                        ) { Text("Money out") }
+                        SegmentedButton(
+                            selected = showIn,
+                            onClick = { showIn = true },
+                            shape = SegmentedButtonDefaults.itemShape(1, 2),
+                        ) { Text("Money in") }
+                    }
                 }
+
                 item {
                     MonthlyBars(
-                        "Income per month", months, m, incomeColor(),
-                        value = { mo -> vm.inMonth(mo).filter { it.isIncome }.sumOf { it.moneyIn } },
+                        if (showIn) "Money in per month" else "Money out per month",
+                        months, m,
+                        if (showIn) inColor() else MaterialTheme.colorScheme.primary,
+                        value = { mo -> if (showIn) vm.totalIn(mo, keys) else vm.totalOut(mo, refunds) },
                     ) { month = it; filter = null }
                 }
 
@@ -225,58 +261,45 @@ fun HomeScreen(vm: MoneyViewModel, onCategorize: () -> Unit, onRules: () -> Unit
 
                 item {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Stat("Spent", rm(spent), Modifier.weight(1f))
-                        Stat("Received", rm(received), Modifier.weight(1f))
+                        Stat("Money out", rm(outTotal), Modifier.weight(1f))
+                        Stat("Money in", rm(inTotal), Modifier.weight(1f))
                         Stat("Money left", vm.moneyLeft(m)?.let { rm(it) } ?: "–", Modifier.weight(1f), bold = true)
                     }
                 }
 
                 if (byCat.isNotEmpty()) item {
+                    val side = if (showIn) "in:" else "out:"
                     Card {
                         Column(Modifier.padding(16.dp)) {
-                            Text("Spending by category", style = MaterialTheme.typography.titleMedium)
+                            Text(if (showIn) "Money in by category" else "Money out by category", style = MaterialTheme.typography.titleMedium)
                             Spacer(Modifier.height(12.dp))
-                            Donut(byCat, spent, "Spent", Modifier.fillMaxWidth().height(180.dp))
+                            Donut(byCat, donutTotal, if (showIn) "In" else "Out", Modifier.fillMaxWidth().height(180.dp))
                             Spacer(Modifier.height(12.dp))
                             byCat.forEach { (cat, amt) ->
-                                val f = "out:$cat"
+                                val f = side + cat
                                 CategoryLine(
-                                    cat, amt, if (spent > 0) amt / spent else 0.0,
+                                    cat, amt, if (donutTotal > 0) amt / donutTotal else 0.0,
                                     selected = filter == f,
                                 ) { filter = if (filter == f) null else f }
                             }
-                            if (filter?.startsWith("out:") == true) {
-                                TextButton(onClick = { filter = null }) { Text("Show all transactions") }
+                            if (!showIn && refunds.isNotEmpty() && list.any { refunds.containsKey(it.key) }) {
+                                Text(
+                                    "Refunded purchases are counted minus what came back.",
+                                    fontSize = 12.sp, color = MaterialTheme.colorScheme.outline,
+                                )
                             }
                         }
                     }
                 }
 
-                if (incomeByCat.isNotEmpty()) item {
-                    Card {
-                        Column(Modifier.padding(16.dp)) {
-                            Text("Income by category", style = MaterialTheme.typography.titleMedium)
-                            Spacer(Modifier.height(12.dp))
-                            Donut(incomeByCat, received, "Received", Modifier.fillMaxWidth().height(180.dp))
-                            Spacer(Modifier.height(12.dp))
-                            incomeByCat.forEach { (cat, amt) ->
-                                val f = "in:$cat"
-                                CategoryLine(
-                                    cat, amt, if (received > 0) amt / received else 0.0,
-                                    selected = filter == f,
-                                ) { filter = if (filter == f) null else f }
-                            }
-                            if (filter?.startsWith("in:") == true) {
-                                TextButton(onClick = { filter = null }) { Text("Show all transactions") }
-                            }
-                        }
-                    }
+                if (filter != null) item {
+                    TextButton(onClick = { filter = null }) { Text("Show all transactions") }
                 }
 
                 item {
                     Text(
                         if (filter == null) "Transactions (${shown.size})"
-                        else (if (filter!!.startsWith("in:")) "Income · " else "Spending · ") +
+                        else (if (filter!!.startsWith("in:")) "Money in · " else "Money out · ") +
                             "${filter!!.substringAfter(':')} (${shown.size})",
                         style = MaterialTheme.typography.titleMedium,
                     )
@@ -289,7 +312,7 @@ fun HomeScreen(vm: MoneyViewModel, onCategorize: () -> Unit, onRules: () -> Unit
                             Text(dayLabel(t.date), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.outline)
                         }
                     }
-                    item(key = t.key) { TxnRow(t) { editing = t } }
+                    item(key = t.key) { TxnRow(t, refundNote(t, keys, refunds)) { editing = t } }
                 }
                 item { Spacer(Modifier.height(32.dp)) }
             }
@@ -297,10 +320,19 @@ fun HomeScreen(vm: MoneyViewModel, onCategorize: () -> Unit, onRules: () -> Unit
     }
 
     editing?.let { t ->
-        CategoryDialog(vm, t, onDismiss = { editing = null }) { cat, keep ->
+        CategoryDialog(
+            vm, t,
+            onDismiss = { editing = null },
+            onLink = { editing = null; linking = t.key },
+        ) { cat, keep ->
             vm.setCategory(t, cat, keep)
             editing = null
+            if (cat == REFUND && t.isIncome && vm.byKey()[t.key]?.refundOf == null) linking = t.key
         }
+    }
+
+    linking?.let { k ->
+        vm.byKey()[k]?.let { r -> RefundPicker(vm, r) { linking = null } } ?: run { linking = null }
     }
 
     vm.lastImport?.let { r ->
@@ -385,7 +417,7 @@ private fun Stat(label: String, value: String, modifier: Modifier, bold: Boolean
 }
 
 @Composable
-private fun incomeColor(): Color =
+fun inColor(): Color =
     if (isSystemInDarkTheme()) Color(0xFF8AB4F8) else Color(0xFF1E5AA8)
 
 @Composable
@@ -497,7 +529,7 @@ private fun CategoryLine(cat: String, amount: Double, share: Double, selected: B
 }
 
 @Composable
-private fun TxnRow(t: Txn, onClick: () -> Unit) {
+private fun TxnRow(t: Txn, note: String?, onClick: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable(onClick = onClick).padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -511,6 +543,7 @@ private fun TxnRow(t: Txn, onClick: () -> Unit) {
                 fontSize = 12.sp,
                 color = if (t.category == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline,
             )
+            if (note != null) Text(note, fontSize = 11.sp, color = inColor(), maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         Text(
             (if (t.isIncome) "+ " else "− ") + rm(t.amount),
@@ -521,7 +554,13 @@ private fun TxnRow(t: Txn, onClick: () -> Unit) {
 }
 
 @Composable
-private fun CategoryDialog(vm: MoneyViewModel, t: Txn, onDismiss: () -> Unit, onPick: (String, Boolean) -> Unit) {
+private fun CategoryDialog(
+    vm: MoneyViewModel,
+    t: Txn,
+    onDismiss: () -> Unit,
+    onLink: () -> Unit,
+    onPick: (String, Boolean) -> Unit,
+) {
     var keep by remember { mutableStateOf(true) }
     var adding by remember { mutableStateOf(false) }
     val options = vm.categoriesFor(t.isIncome)
@@ -531,6 +570,16 @@ private fun CategoryDialog(vm: MoneyViewModel, t: Txn, onDismiss: () -> Unit, on
         text = {
             Column {
                 Text("${dayLabel(t.date)} · ${rm(t.amount)}", color = MaterialTheme.colorScheme.outline)
+                if (t.isIncome && t.category == REFUND) {
+                    val orig = t.refundOf?.takeIf { it.isNotEmpty() }?.let { vm.byKey()[it] }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            orig?.let { "Refund of ${it.merchant} · ${rm(it.moneyOut)}" } ?: "Not linked to a purchase",
+                            Modifier.weight(1f), fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        )
+                        TextButton(onClick = onLink) { Text(if (orig == null) "Link" else "Change") }
+                    }
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = keep, onCheckedChange = { keep = it })
                     Text("Remember for this payee", fontSize = 14.sp)
@@ -552,7 +601,7 @@ private fun CategoryDialog(vm: MoneyViewModel, t: Txn, onDismiss: () -> Unit, on
     )
     if (adding) {
         CategoryEditor(
-            title = if (t.isIncome) "New income category" else "New spending category",
+            title = if (t.isIncome) "New money in category" else "New money out category",
             initialName = "", initialColor = PICKER_COLORS[0], nameEditable = true,
             onDismiss = { adding = false },
             onSave = { name, color ->
@@ -697,6 +746,14 @@ fun CategorizeScreen(vm: MoneyViewModel, onDone: () -> Unit) {
     val total = remember { vm.uncategorized().size.coerceAtLeast(1) }
     val current = queue.firstOrNull()
     var adding by remember { mutableStateOf(false) }
+    var linking by remember { mutableStateOf<String?>(null) }
+    fun pick(t: Txn, c: String) {
+        vm.setCategory(t, c, remember = true)
+        if (c == REFUND && t.isIncome && vm.byKey()[t.key]?.refundOf == null) linking = t.key
+    }
+    linking?.let { k ->
+        vm.byKey()[k]?.let { r -> RefundPicker(vm, r) { linking = null } } ?: run { linking = null }
+    }
 
     Scaffold(
         topBar = {
@@ -738,7 +795,7 @@ fun CategorizeScreen(vm: MoneyViewModel, onDone: () -> Unit) {
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp)) {
                     Text(
-                        (if (current.isIncome) "Received " else "Spent ") + rm(current.amount),
+                        (if (current.isIncome) "Money in " else "Money out ") + rm(current.amount),
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.Bold,
                         color = if (current.isIncome) Color(0xFF1A8F5A) else MaterialTheme.colorScheme.onSurface,
@@ -762,20 +819,20 @@ fun CategorizeScreen(vm: MoneyViewModel, onDone: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(options) { c ->
-                    CategoryButton(c, selected = false) { vm.setCategory(current, c, remember = true) }
+                    CategoryButton(c, selected = false) { pick(current, c) }
                 }
                 item { NewCategoryButton { adding = true } }
             }
             if (adding) {
                 CategoryEditor(
-                    title = if (current.isIncome) "New income category" else "New spending category",
+                    title = if (current.isIncome) "New money in category" else "New money out category",
                     initialName = "", initialColor = PICKER_COLORS[0], nameEditable = true,
                     onDismiss = { adding = false },
                     onSave = { name, color ->
                         vm.addCategory(name, current.isIncome, color).also { err ->
                             if (err == null) {
                                 adding = false
-                                vm.setCategory(current, name.trim().replace(Regex("\\s+"), " "), remember = true)
+                                pick(current, name.trim().replace(Regex("\\s+"), " "))
                             }
                         }
                     },
@@ -795,6 +852,9 @@ fun CategorizeScreen(vm: MoneyViewModel, onDone: () -> Unit) {
 @Composable
 fun RulesScreen(vm: MoneyViewModel, onBack: () -> Unit) {
     val rules = vm.learned.entries.map { it.key to it.value }.sortedBy { it.first.substringAfter(':') }
+    var editing by remember { mutableStateOf<String?>(null) }   // memory key
+    var forgetting by remember { mutableStateOf<String?>(null) }
+    var done by remember { mutableStateOf<String?>(null) }      // result message
     Scaffold(
         topBar = {
             TopAppBar(
@@ -808,29 +868,120 @@ fun RulesScreen(vm: MoneyViewModel, onBack: () -> Unit) {
         LazyColumn(Modifier.fillMaxSize().padding(pad), contentPadding = PaddingValues(16.dp)) {
             item {
                 Text(
-                    "Payees the app learned from you. Built-in rules (Shopee, Setel, Cyberport parking…) aren't listed. " +
-                        "Delete one to be asked again next time.",
+                    "Payees the app learned from you. Tap one to change its category: every transaction from that payee " +
+                        "changes too, old ones included. Delete one to be asked again next time. " +
+                        "Built-in rules (Shopee, Setel, Cyberport parking…) aren't listed.",
                     fontSize = 13.sp, color = MaterialTheme.colorScheme.outline,
                 )
                 Spacer(Modifier.height(12.dp))
             }
             if (rules.isEmpty()) item { Text("Nothing remembered yet.") }
             items(rules, key = { it.first }) { (k, cat) ->
-                Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                val n = vm.payeeCount(k)
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { editing = k }
+                        .padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.size(10.dp).clip(CircleShape).background(categoryColor(cat)))
+                    Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
                         Text(k.substringAfter(':').uppercase(Locale.ROOT), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            (if (k.startsWith("in:")) "Money in → " else "Money out → ") + cat,
+                            (if (k.startsWith("in:")) "Money in → " else "Money out → ") + cat +
+                                " · $n transaction${if (n == 1) "" else "s"}",
                             fontSize = 12.sp, color = MaterialTheme.colorScheme.outline,
                         )
                     }
-                    FilledTonalButton(onClick = { vm.forget(k) }) {
-                        Icon(Icons.Filled.Delete, contentDescription = "Forget", modifier = Modifier.size(18.dp))
+                    IconButton(onClick = { editing = k }) {
+                        Icon(Icons.Filled.Edit, contentDescription = "Change category", modifier = Modifier.size(20.dp))
+                    }
+                    IconButton(onClick = { forgetting = k }) {
+                        Icon(Icons.Filled.Delete, contentDescription = "Forget", modifier = Modifier.size(20.dp))
                     }
                 }
                 HorizontalDivider()
             }
         }
+    }
+
+    editing?.let { k ->
+        val income = k.startsWith("in:")
+        val current = vm.learned[k]
+        val n = vm.payeeCount(k)
+        var adding by remember(k) { mutableStateOf(false) }
+        fun applyCat(cat: String) {
+            val changed = vm.changeRemembered(k, cat)
+            editing = null
+            done = "${k.substringAfter(':').uppercase(Locale.ROOT)} → $cat\n" +
+                (if (changed == 0) "No transactions needed changing."
+                else "$changed transaction${if (changed == 1) "" else "s"} updated.") +
+                (if (cat == REFUND && income) "\nRefunds without an obvious purchase say \"tap to link\" in the list." else "")
+        }
+        AlertDialog(
+            onDismissRequest = { editing = null },
+            title = { Text(k.substringAfter(':').uppercase(Locale.ROOT), maxLines = 2, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column {
+                    Text(
+                        "Pick the new category. All $n transaction${if (n == 1) "" else "s"} from this payee will use it.",
+                        fontSize = 13.sp, color = MaterialTheme.colorScheme.outline,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(2),
+                        modifier = Modifier.height(320.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(vm.categoriesFor(income)) { c ->
+                            CategoryButton(c, selected = c == current) { applyCat(c) }
+                        }
+                        item { NewCategoryButton { adding = true } }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { editing = null }) { Text("Cancel") } },
+        )
+        if (adding) {
+            CategoryEditor(
+                title = if (income) "New money in category" else "New money out category",
+                initialName = "", initialColor = PICKER_COLORS[0], nameEditable = true,
+                onDismiss = { adding = false },
+                onSave = { name, color ->
+                    vm.addCategory(name, income, color).also { err ->
+                        if (err == null) { adding = false; applyCat(name.trim().replace(Regex("\\s+"), " ")) }
+                    }
+                },
+            )
+        }
+    }
+
+    forgetting?.let { k ->
+        AlertDialog(
+            onDismissRequest = { forgetting = null },
+            title = { Text("Forget this payee?") },
+            text = {
+                Text(
+                    "${k.substringAfter(':').uppercase(Locale.ROOT)} won't be sorted automatically any more. " +
+                        "Transactions already sorted keep their category."
+                )
+            },
+            confirmButton = { TextButton(onClick = { vm.forget(k); forgetting = null }) { Text("Forget") } },
+            dismissButton = { TextButton(onClick = { forgetting = null }) { Text("Cancel") } },
+        )
+    }
+
+    done?.let { msg ->
+        AlertDialog(
+            onDismissRequest = { done = null },
+            title = { Text("Updated") },
+            text = { Text(msg) },
+            confirmButton = { TextButton(onClick = { done = null }) { Text("OK") } },
+        )
     }
 }
 
@@ -862,7 +1013,7 @@ fun CategoriesScreen(vm: MoneyViewModel, onBack: () -> Unit) {
             for (income in listOf(false, true)) {
                 item(key = "h-$income") {
                     Row(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(if (income) "Income" else "Spending", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                        Text(if (income) "Money in" else "Money out", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                         TextButton(onClick = { editing = "" to income }) {
                             Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(4.dp))
@@ -896,7 +1047,7 @@ fun CategoriesScreen(vm: MoneyViewModel, onBack: () -> Unit) {
         val custom = isNew || vm.isCustom(name, income)
         CategoryEditor(
             title = when {
-                isNew -> if (income) "New income category" else "New spending category"
+                isNew -> if (income) "New money in category" else "New money out category"
                 else -> "Edit category"
             },
             initialName = name,
@@ -930,4 +1081,56 @@ fun CategoriesScreen(vm: MoneyViewModel, onBack: () -> Unit) {
             dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } },
         )
     }
+}
+
+// ---------------------------------------------------------------- refund linking
+
+/** Lets the user say which purchase a refund gave money back for. */
+@Composable
+fun RefundPicker(vm: MoneyViewModel, refund: Txn, onDone: () -> Unit) {
+    val candidates = remember(refund.key) { vm.refundCandidates(refund).take(40) }
+    AlertDialog(
+        onDismissRequest = onDone,
+        title = { Text("Which purchase was refunded?") },
+        text = {
+            Column {
+                Text(
+                    "${refund.merchant} gave back ${rm(refund.moneyIn)} on ${shortDay(refund.date)}. " +
+                        "Pick the purchase and the refund cancels it out, so neither shows in the charts.",
+                    fontSize = 13.sp, color = MaterialTheme.colorScheme.outline,
+                )
+                Spacer(Modifier.height(8.dp))
+                if (candidates.isEmpty()) {
+                    Text("No money-out transaction of at least ${rm(refund.moneyIn)} in the 4 months before it.")
+                } else {
+                    LazyColumn(Modifier.height(320.dp)) {
+                        items(candidates, key = { it.key }) { c ->
+                            val linked = refund.refundOf == c.key
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (linked) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+                                    .clickable { vm.linkRefund(refund.key, c.key); onDone() }
+                                    .padding(vertical = 8.dp, horizontal = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(Modifier.size(10.dp).clip(CircleShape).background(categoryColor(c.category)))
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(c.merchant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(shortDay(c.date) + " · " + (c.category ?: NEEDS_CATEGORY), fontSize = 12.sp, color = MaterialTheme.colorScheme.outline)
+                                }
+                                Text(rm(c.moneyOut), fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { vm.linkRefund(refund.key, null); onDone() }) { Text("Don't link") }
+        },
+        dismissButton = { TextButton(onClick = onDone) { Text("Later") } },
+    )
 }
