@@ -235,6 +235,29 @@ class MoneyViewModel(app: Application) : AndroidViewModel(app) {
         save()
     }
 
+    /** Transactions that belong to a remembered payee rule. */
+    fun payeeCount(memoryKey: String): Int =
+        txns.count { Categorizer.memoryKey(it.merchant, it.isIncome) == memoryKey }
+
+    /**
+     * Changes a remembered payee's category and re-categorises every transaction
+     * from that payee, old ones included. Returns how many transactions changed.
+     */
+    fun changeRemembered(memoryKey: String, category: String): Int {
+        learned[memoryKey] = category
+        var changed = 0
+        for (i in txns.indices) {
+            val t = txns[i]
+            if (Categorizer.memoryKey(t.merchant, t.isIncome) == memoryKey && t.category != category) {
+                txns[i] = t.copy(category = category, refundOf = null)
+                changed++
+            }
+        }
+        autoLinkAll()
+        save()
+        return changed
+    }
+
     fun forget(memoryKey: String) {
         learned.remove(memoryKey)
         save()

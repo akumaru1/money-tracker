@@ -35,6 +35,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -851,6 +852,9 @@ fun CategorizeScreen(vm: MoneyViewModel, onDone: () -> Unit) {
 @Composable
 fun RulesScreen(vm: MoneyViewModel, onBack: () -> Unit) {
     val rules = vm.learned.entries.map { it.key to it.value }.sortedBy { it.first.substringAfter(':') }
+    var editing by remember { mutableStateOf<String?>(null) }   // memory key
+    var forgetting by remember { mutableStateOf<String?>(null) }
+    var done by remember { mutableStateOf<String?>(null) }      // result message
     Scaffold(
         topBar = {
             TopAppBar(
@@ -864,29 +868,120 @@ fun RulesScreen(vm: MoneyViewModel, onBack: () -> Unit) {
         LazyColumn(Modifier.fillMaxSize().padding(pad), contentPadding = PaddingValues(16.dp)) {
             item {
                 Text(
-                    "Payees the app learned from you. Built-in rules (Shopee, Setel, Cyberport parking…) aren't listed. " +
-                        "Delete one to be asked again next time.",
+                    "Payees the app learned from you. Tap one to change its category: every transaction from that payee " +
+                        "changes too, old ones included. Delete one to be asked again next time. " +
+                        "Built-in rules (Shopee, Setel, Cyberport parking…) aren't listed.",
                     fontSize = 13.sp, color = MaterialTheme.colorScheme.outline,
                 )
                 Spacer(Modifier.height(12.dp))
             }
             if (rules.isEmpty()) item { Text("Nothing remembered yet.") }
             items(rules, key = { it.first }) { (k, cat) ->
-                Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                val n = vm.payeeCount(k)
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { editing = k }
+                        .padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.size(10.dp).clip(CircleShape).background(categoryColor(cat)))
+                    Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
                         Text(k.substringAfter(':').uppercase(Locale.ROOT), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            (if (k.startsWith("in:")) "Money in → " else "Money out → ") + cat,
+                            (if (k.startsWith("in:")) "Money in → " else "Money out → ") + cat +
+                                " · $n transaction${if (n == 1) "" else "s"}",
                             fontSize = 12.sp, color = MaterialTheme.colorScheme.outline,
                         )
                     }
-                    FilledTonalButton(onClick = { vm.forget(k) }) {
-                        Icon(Icons.Filled.Delete, contentDescription = "Forget", modifier = Modifier.size(18.dp))
+                    IconButton(onClick = { editing = k }) {
+                        Icon(Icons.Filled.Edit, contentDescription = "Change category", modifier = Modifier.size(20.dp))
+                    }
+                    IconButton(onClick = { forgetting = k }) {
+                        Icon(Icons.Filled.Delete, contentDescription = "Forget", modifier = Modifier.size(20.dp))
                     }
                 }
                 HorizontalDivider()
             }
         }
+    }
+
+    editing?.let { k ->
+        val income = k.startsWith("in:")
+        val current = vm.learned[k]
+        val n = vm.payeeCount(k)
+        var adding by remember(k) { mutableStateOf(false) }
+        fun applyCat(cat: String) {
+            val changed = vm.changeRemembered(k, cat)
+            editing = null
+            done = "${k.substringAfter(':').uppercase(Locale.ROOT)} → $cat\n" +
+                (if (changed == 0) "No transactions needed changing."
+                else "$changed transaction${if (changed == 1) "" else "s"} updated.") +
+                (if (cat == REFUND && income) "\nRefunds without an obvious purchase say \"tap to link\" in the list." else "")
+        }
+        AlertDialog(
+            onDismissRequest = { editing = null },
+            title = { Text(k.substringAfter(':').uppercase(Locale.ROOT), maxLines = 2, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column {
+                    Text(
+                        "Pick the new category. All $n transaction${if (n == 1) "" else "s"} from this payee will use it.",
+                        fontSize = 13.sp, color = MaterialTheme.colorScheme.outline,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(2),
+                        modifier = Modifier.height(320.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(vm.categoriesFor(income)) { c ->
+                            CategoryButton(c, selected = c == current) { applyCat(c) }
+                        }
+                        item { NewCategoryButton { adding = true } }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { editing = null }) { Text("Cancel") } },
+        )
+        if (adding) {
+            CategoryEditor(
+                title = if (income) "New money in category" else "New money out category",
+                initialName = "", initialColor = PICKER_COLORS[0], nameEditable = true,
+                onDismiss = { adding = false },
+                onSave = { name, color ->
+                    vm.addCategory(name, income, color).also { err ->
+                        if (err == null) { adding = false; applyCat(name.trim().replace(Regex("\\s+"), " ")) }
+                    }
+                },
+            )
+        }
+    }
+
+    forgetting?.let { k ->
+        AlertDialog(
+            onDismissRequest = { forgetting = null },
+            title = { Text("Forget this payee?") },
+            text = {
+                Text(
+                    "${k.substringAfter(':').uppercase(Locale.ROOT)} won't be sorted automatically any more. " +
+                        "Transactions already sorted keep their category."
+                )
+            },
+            confirmButton = { TextButton(onClick = { vm.forget(k); forgetting = null }) { Text("Forget") } },
+            dismissButton = { TextButton(onClick = { forgetting = null }) { Text("Cancel") } },
+        )
+    }
+
+    done?.let { msg ->
+        AlertDialog(
+            onDismissRequest = { done = null },
+            title = { Text("Updated") },
+            text = { Text(msg) },
+            confirmButton = { TextButton(onClick = { done = null }) { Text("OK") } },
+        )
     }
 }
 
