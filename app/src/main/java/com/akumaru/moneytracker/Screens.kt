@@ -1035,6 +1035,7 @@ fun RulesScreen(vm: MoneyViewModel, onBack: () -> Unit) {
     val rules = vm.learned.entries.map { it.key to it.value }.sortedBy { it.first.substringAfter(':') }
     var editing by remember { mutableStateOf<String?>(null) }   // memory key
     var forgetting by remember { mutableStateOf<String?>(null) }
+    var coloring by remember { mutableStateOf<Pair<String, Boolean>?>(null) }   // category to income
     var done by remember { mutableStateOf<String?>(null) }      // result message
     Scaffold(
         topBar = {
@@ -1050,7 +1051,8 @@ fun RulesScreen(vm: MoneyViewModel, onBack: () -> Unit) {
             item {
                 Text(
                     "Payees the app learned from you. Tap one to change its category: every transaction from that payee " +
-                        "changes too, old ones included. Delete one to be asked again next time. " +
+                        "changes too, old ones included. Tap the coloured dot to change the category's colour everywhere in the app. " +
+                        "Delete one to be asked again next time. " +
                         "Built-in rules (Shopee, Setel, Cyberport parking…) aren't listed.",
                     fontSize = 13.sp, color = MaterialTheme.colorScheme.outline,
                 )
@@ -1067,8 +1069,16 @@ fun RulesScreen(vm: MoneyViewModel, onBack: () -> Unit) {
                         .padding(vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(Modifier.size(10.dp).clip(CircleShape).background(categoryColor(cat)))
-                    Spacer(Modifier.width(10.dp))
+                    Box(
+                        Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable(onClickLabel = "Change colour of $cat") { coloring = cat to k.startsWith("in:") },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(Modifier.size(22.dp).clip(CircleShape).background(categoryColor(cat)))
+                    }
+                    Spacer(Modifier.width(6.dp))
                     Column(Modifier.weight(1f)) {
                         Text(k.substringAfter(':').uppercase(Locale.ROOT), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
@@ -1126,6 +1136,11 @@ fun RulesScreen(vm: MoneyViewModel, onBack: () -> Unit) {
                 }
             },
             confirmButton = { TextButton(onClick = { editing = null }) { Text("Cancel") } },
+            dismissButton = {
+                if (current != null) {
+                    TextButton(onClick = { editing = null; coloring = current to income }) { Text("Change colour") }
+                }
+            },
         )
         if (adding) {
             CategoryEditor(
@@ -1139,6 +1154,19 @@ fun RulesScreen(vm: MoneyViewModel, onBack: () -> Unit) {
                 },
             )
         }
+    }
+
+    coloring?.let { (cat, income) ->
+        CategoryEditor(
+            title = "Edit category",
+            initialName = cat,
+            initialColor = categoryColor(cat).toArgb(),
+            nameEditable = vm.isCustom(cat, income),
+            onDismiss = { coloring = null },
+            onSave = { name, color ->
+                vm.editCategory(cat, income, name, color).also { if (it == null) coloring = null }
+            },
+        )
     }
 
     forgetting?.let { k ->
