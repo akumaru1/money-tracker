@@ -1,5 +1,6 @@
 package com.akumaru.moneytracker
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,12 +30,16 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
@@ -42,9 +48,12 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -56,10 +65,12 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -77,13 +88,18 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.akumaru.moneytracker.core.Categorizer
+import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
@@ -154,7 +170,18 @@ fun HomeScreen(vm: MoneyViewModel, onCategorize: () -> Unit, onRules: () -> Unit
     var confirm by remember { mutableStateOf<String?>(null) } // "month" | "all"
     var showIn by rememberSaveable { mutableStateOf(false) }   // charts: money in or money out
     var linking by remember { mutableStateOf<String?>(null) }  // key of a refund to link
+    var manual by rememberSaveable { mutableStateOf<String?>(null) }  // hand-added form: "" = new, else key to edit
     val needCount = vm.uncategorized().size
+
+    val manualKey = manual
+    if (manualKey != null) {
+        ManualScreen(vm, vm.byKey()[manualKey], onBack = { manual = null }) { savedMonth ->
+            month = savedMonth
+            filter = null
+            manual = null
+        }
+        return
+    }
 
     Scaffold(
         topBar = {
@@ -174,6 +201,13 @@ fun HomeScreen(vm: MoneyViewModel, onCategorize: () -> Unit, onRules: () -> Unit
                         }
                     }
                 },
+            )
+        },
+        floatingActionButton = {
+            ExtendedFloatingActionButton(
+                onClick = { manual = "" },
+                icon = { Icon(Icons.Filled.Add, contentDescription = null) },
+                text = { Text("Money out") },
             )
         },
     ) { pad ->
@@ -312,9 +346,11 @@ fun HomeScreen(vm: MoneyViewModel, onCategorize: () -> Unit, onRules: () -> Unit
                             Text(dayLabel(t.date), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.outline)
                         }
                     }
-                    item(key = t.key) { TxnRow(t, refundNote(t, keys, refunds)) { editing = t } }
+                    item(key = t.key) { TxnRow(t, listOfNotNull(if (t.isManual) "Added by hand" else null, refundNote(t, keys, refunds)).joinToString(" · ").ifEmpty { null }) {
+                        if (t.isManual) manual = t.key else editing = t
+                    } }
                 }
-                item { Spacer(Modifier.height(32.dp)) }
+                item { Spacer(Modifier.height(88.dp)) }  // room for the Money out button
             }
         }
     }
@@ -368,7 +404,13 @@ fun HomeScreen(vm: MoneyViewModel, onCategorize: () -> Unit, onRules: () -> Unit
         AlertDialog(
             onDismissRequest = { confirm = null },
             title = { Text(if (what == "all") "Delete all data?" else "Delete ${month?.let { monthLabel(it) }}?") },
-            text = { Text("Transactions are removed from the app. Remembered categories are kept. You can import the CIMB file again.") },
+            text = {
+                val byHand = vm.txns.count { it.isManual && (what == "all" || it.month == month) }
+                Text(
+                    "Transactions are removed from the app. Remembered categories are kept. You can import the CIMB file again." +
+                        if (byHand > 0) "\n\n$byHand added by hand will be gone for good: they aren't in the CIMB file." else ""
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     if (what == "all") vm.deleteAll() else month?.let { vm.deleteMonth(it) }
@@ -732,6 +774,145 @@ private fun CategoryButton(c: String, selected: Boolean, onClick: () -> Unit) {
             fontWeight = FontWeight.Medium,
             color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
             maxLines = 2,
+        )
+    }
+}
+
+// ---------------------------------------------------------------- money out added by hand
+
+private val AMOUNT_INPUT = Regex("\\d{0,7}(\\.\\d{0,2})?")
+
+/** Form for a money-out typed in by hand. [existing] null = new. [onSaved] gets the month it landed in. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ManualScreen(vm: MoneyViewModel, existing: Txn?, onBack: () -> Unit, onSaved: (String) -> Unit) {
+    var amount by rememberSaveable { mutableStateOf(existing?.let { String.format(Locale.US, "%.2f", it.moneyOut) } ?: "") }
+    var name by rememberSaveable { mutableStateOf(existing?.merchant ?: "") }
+    var date by rememberSaveable { mutableStateOf(existing?.date ?: LocalDate.now().toString()) }
+    var category by rememberSaveable { mutableStateOf(existing?.category) }
+    var picking by rememberSaveable { mutableStateOf(false) }
+    var adding by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf(false) }
+
+    val value = amount.toDoubleOrNull() ?: 0.0
+    val ready = value > 0 && name.isNotBlank() && category != null
+    BackHandler(onBack = onBack)
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(if (existing == null) "Add money out" else "Edit money out") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
+                },
+                actions = {
+                    if (existing != null) IconButton(onClick = { deleting = true }) {
+                        Icon(Icons.Filled.Delete, contentDescription = "Delete")
+                    }
+                    TextButton(
+                        enabled = ready,
+                        onClick = {
+                            vm.saveManual(existing?.key, date, name, value, category!!)
+                            onSaved(date.substring(0, 7))
+                        },
+                    ) { Text("Save") }
+                },
+            )
+        },
+    ) { pad ->
+        Column(
+            Modifier.fillMaxSize().padding(pad).imePadding().verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            OutlinedTextField(
+                value = amount,
+                onValueChange = { v -> v.replace(',', '.').let { if (AMOUNT_INPUT.matches(it)) amount = it } },
+                label = { Text("Amount") },
+                prefix = { Text("RM ") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Next),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("Name") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Done),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedButton(onClick = { picking = true }, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Filled.DateRange, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    (if (date == LocalDate.now().toString()) "Today, " else "") +
+                        LocalDate.parse(date).format(DateTimeFormatter.ofPattern("EEE d MMM yyyy", Locale.ENGLISH))
+                )
+            }
+            Text("Category", style = MaterialTheme.typography.titleMedium)
+            // null = the "New category" button at the end
+            (vm.spendingCategories() + listOf<String?>(null)).chunked(2).forEach { pair ->
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    pair.forEach { c ->
+                        Box(Modifier.weight(1f)) {
+                            if (c == null) NewCategoryButton { adding = true }
+                            else CategoryButton(c, selected = c == category) { category = c }
+                        }
+                    }
+                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+    }
+
+    if (picking) {
+        // the picker works in UTC midnights
+        val state = rememberDatePickerState(
+            initialSelectedDateMillis = LocalDate.parse(date).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli(),
+            selectableDates = object : SelectableDates {
+                override fun isSelectableDate(utcTimeMillis: Long): Boolean =
+                    !Instant.ofEpochMilli(utcTimeMillis).atZone(ZoneOffset.UTC).toLocalDate().isAfter(LocalDate.now())
+                override fun isSelectableYear(year: Int): Boolean = year <= LocalDate.now().year
+            },
+        )
+        DatePickerDialog(
+            onDismissRequest = { picking = false },
+            confirmButton = {
+                TextButton(onClick = {
+                    state.selectedDateMillis?.let {
+                        date = Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate().toString()
+                    }
+                    picking = false
+                }) { Text("OK") }
+            },
+            dismissButton = { TextButton(onClick = { picking = false }) { Text("Cancel") } },
+        ) { DatePicker(state) }
+    }
+
+    if (adding) {
+        CategoryEditor(
+            title = "New money out category",
+            initialName = "", initialColor = PICKER_COLORS[0], nameEditable = true,
+            onDismiss = { adding = false },
+            onSave = { n, color ->
+                vm.addCategory(n, false, color).also { err ->
+                    if (err == null) { adding = false; category = n.trim().replace(Regex("\\s+"), " ") }
+                }
+            },
+        )
+    }
+
+    if (deleting && existing != null) {
+        AlertDialog(
+            onDismissRequest = { deleting = false },
+            title = { Text("Delete this money out?") },
+            text = { Text("${existing.merchant} · ${rm(existing.moneyOut)}") },
+            confirmButton = {
+                TextButton(onClick = { vm.deleteManual(existing.key); onBack() }) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { deleting = false }) { Text("Cancel") } },
         )
     }
 }
