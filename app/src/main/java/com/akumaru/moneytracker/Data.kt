@@ -37,7 +37,12 @@ data class Txn(
     val isIncome: Boolean get() = moneyIn > 0 && moneyOut == 0.0
     val month: String get() = date.substring(0, 7)
     val amount: Double get() = if (isIncome) moneyIn else moneyOut
+    /** Typed in by the user, not from a bank file. */
+    val isManual: Boolean get() = key.startsWith(MANUAL_PREFIX)
 }
+
+/** Bank keys start with a date, so these never clash with an imported transaction. */
+const val MANUAL_PREFIX = "manual|"
 
 const val NEEDS_CATEGORY = "Needs category"
 const val REFUND = "Refund"
@@ -213,6 +218,38 @@ class MoneyViewModel(app: Application) : AndroidViewModel(app) {
             lastImport = result
             busy = false
         }
+    }
+
+    // ------------------------------------------------------------------ added by hand
+
+    /** Adds a money-out by hand, or updates the one with [key]. No balance, so "money left" stays the bank's. */
+    fun saveManual(key: String?, date: String, name: String, amount: Double, category: String) {
+        val clean = name.trim().replace(Regex("\\s+"), " ")
+        if (key == null) {
+            txns.add(
+                Txn(
+                    key = MANUAL_PREFIX + java.util.UUID.randomUUID(),
+                    date = date,
+                    description = "Added by hand",
+                    merchant = clean,
+                    moneyOut = amount,
+                    moneyIn = 0.0,
+                    balance = Double.NaN,
+                    seq = (txns.maxOfOrNull { it.seq } ?: 0L) + 1,
+                    category = category,
+                )
+            )
+        } else {
+            replace(key) { it.copy(date = date, merchant = clean, moneyOut = amount, category = category) }
+        }
+        save()
+    }
+
+    fun deleteManual(key: String) {
+        txns.removeAll { it.key == key && it.isManual }
+        for (i in txns.indices) if (txns[i].refundOf == key) txns[i] = txns[i].copy(refundOf = null)
+        autoLinkAll()
+        save()
     }
 
     // ------------------------------------------------------------------ categories
